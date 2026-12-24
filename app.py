@@ -407,18 +407,20 @@ def create_app(root=None, start=False, remote_factory=None, config_path=None, ru
         if action=='connect':
             def connect(job=None):
                 server=engine.store.get('servers',server_id)
+                configuration = engine.probe_configuration(server)
                 key,snapshot,error=engine.poll_one(server)
-                with engine.lock:
+                with engine.lock, engine.store.lock:
                     server=engine.store.get('servers',key)
-                    server.update(connected=not error,error=error or '')
-                    if snapshot:
-                        engine.save_work_sample(server,snapshot)
-                    engine.store.put('servers',server)
+                    if engine.probe_configuration(server) != configuration:
+                        raise ValueError('服务器配置已改变，请重新连接')
+                    if not snapshot or engine.save_work_sample(server, snapshot):
+                        server.update(connected=not error,error=error or '')
+                        engine.store.put('servers',server)
                 if error:
                     raise ValueError(error)
                 return {'connected':True}
             return jsonify(engine.enqueue('连接服务器',connect))
-        with engine.lock:
+        with engine.lock, engine.store.lock:
             server=engine.store.get('servers',server_id)
             if action=='pause':
                 server['paused']=not server.get('paused',False)

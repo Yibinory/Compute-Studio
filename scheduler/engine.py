@@ -11,7 +11,7 @@ from pathlib import Path
 import keyring
 
 from .files import copy_tree, manifest, name, relative
-from .policy import ACTIVE, choose, dependencies_ready, dependency_reason
+from .policy import ACTIVE, choose, dependency_reason, gpu_wait_reason
 from .remote import Remote
 from .storage import Store, uid
 from .sharing import detect, configuration
@@ -22,6 +22,7 @@ from .file_process import run as file_process
 from . import workdirs
 
 DEFAULTS = {'id':'global', 'paused':False, 'poll_seconds':5, 'history_samples':6, 'stale_seconds':30, 'zero_memory_reservation_mb':1024, 'cleanup_check_seconds':3600,'content_store_enabled':True,'cache_scan_hours':24,'auto_requeue_interrupted':True,'interruption_retry_limit':2,'interruption_retry_delay':30}
+QUEUED = ('queued', 'waiting', 'blocked')
 
 
 class Engine:
@@ -44,7 +45,6 @@ class Engine:
         self.recovery_cursor = None
         self.probe_pending = {}
         self.probe_started = {}
-        self.probe_configs = {}
         self.control_locks = {}
         self.project_storage_busy=set()
         self.content_locks={}
@@ -298,7 +298,14 @@ class Engine:
                 server['existing_project_root'] = (
                     {'path':prior if prior in workdirs.roots(server) else server['work_root'], 'through':time.time()}
                     if old else None)
-            self.store.put('servers',server)
+            with self.store.lock:
+                # A monitor can finish while the administrator edits server settings.
+                if old and not changed:
+                    latest = self.store.get('servers', key)
+                    for field in ('connected', 'error', 'snapshot', 'history', 'volume_ids'):
+                        if field in latest:
+                            server[field] = latest[field]
+                self.store.put('servers',server)
             self.store.event('保存服务器：'+server['name'])
             return server
 
@@ -725,50 +732,78 @@ class Engine:
 
     @staticmethod
     def save_work_sample(server,snapshot):
+        # Monitor, manual connect and pre-launch probes can finish in any order.
+        if server.get('snapshot', {}).get('sampled_at', 0) > snapshot['sampled_at']:
+            return False
         for path,sample in snapshot.get('work_volumes',{}).items():
             if sample.get('device'):
                 server.setdefault('volume_ids',{}).setdefault(path,sample['device'])
         server['snapshot']=snapshot
+        return True
 
     @staticmethod
     def probe_configuration(server):
         return [server.get(k) for k in ('host','port','username','identity_file','proxy_jump','trust_new_host','credential_revision','work_root','data_root','extra_work_roots')]
 
+    def _poll_and_save(self, server):
+        """Publish on the monitor worker without waiting for another queue pass."""
+        configuration = self.probe_configuration(server)
+        key, snapshot, error = self.poll_one(server)
+        with self.store.lock:
+            if self.storage_moving or self.stop_event.is_set():
+                return
+            server = self.store.get('servers', key)
+            if not server.get('enabled') or self.probe_configuration(server) != configuration:
+                return
+            if snapshot and not self.save_work_sample(server, snapshot):
+                return
+            previous_error = server.get('error')
+            server.update(connected=not error, error=error or '')
+            if snapshot:
+                history = server.setdefault('history', {})
+                for gpu in snapshot.get('gpus', []):
+                    gkey = gpu.get('uuid') or str(gpu['index'])
+                    history[gkey] = (history.get(gkey, []) + [gpu])[-self.settings['history_samples']:]
+            elif error != previous_error:
+                self.store.event('连接 '+server['name']+'：'+error, 'warning')
+            self.store.put('servers', server)
+        if self.background_runtime:
+            self.wake_event.set()
+
+    def _poll_servers(self):
+        servers = [s for s in self.store.all('servers') if s.get('enabled')]
+        if not self.background_runtime:
+            futures = [self.pollers.submit(self._poll_and_save, s) for s in servers]
+            for future in futures:
+                future.result()
+            return
+        # Only the scheduler owns these maps. A finished future has already saved its result.
+        for key, future in list(self.probe_pending.items()):
+            if future.done():
+                del self.probe_pending[key]
+                future.result()
+        for server in servers:
+            key = server['id']
+            now = time.monotonic()
+            if key not in self.probe_pending and now - self.probe_started.get(key, -1000) >= self.settings['poll_seconds']:
+                self.probe_started[key] = now
+                self.probe_pending[key] = self.pollers.submit(self._poll_and_save, server)
+
     def tick(self):
         if self.storage_moving or self.stop_event.is_set():return
-        servers=[s for s in self.store.all('servers') if s.get('enabled')]
-        if self.background_runtime:
-            completed=[]
-            for server in servers:
-                key=server['id'];future=self.probe_pending.get(key)
-                if future is None and time.monotonic()-self.probe_started.get(key,-1000)>=self.settings['poll_seconds']:
-                    self.probe_started[key]=time.monotonic();self.probe_configs[key]=self.probe_configuration(server);self.probe_pending[key]=self.pollers.submit(self.poll_one,server)
-                elif future is not None and future.done():completed.append((*future.result(),self.probe_configs.pop(key,None)));self.probe_pending.pop(key,None)
-        else:
-            completed=[(*f.result(),self.probe_configuration(server)) for server,f in [(s,self.pollers.submit(self.poll_one,s)) for s in servers]]
-        for key,snapshot,error,configuration in completed:
-            with self.store.lock:
-                server=self.store.get('servers',key);previous_error=server.get('error')
-                if self.probe_configuration(server)!=configuration:continue
-                server.update(connected=not error,error=error or '')
-                if snapshot:
-                    self.save_work_sample(server,snapshot)
-                    history=server.setdefault('history',{})
-                    for gpu in snapshot.get('gpus',[]):
-                        gkey=gpu.get('uuid') or str(gpu['index'])
-                        history[gkey]=(history.get(gkey,[])+[gpu])[-self.settings['history_samples']:]
-                elif error!=previous_error:self.store.event('连接 '+server['name']+'：'+error,'warning')
-                self.store.put('servers',server)
+        self._poll_servers()
         self.recover()
         if self.background_runtime:self.code_sources.schedule()
         if not self.settings.get('paused'):
-            queued=sorted([t for t in self.store.summaries('tasks') if not t.get('archived') and t['status'] in ('queued','waiting','blocked')],key=lambda t:(t['priority'],t['seq']))
+            pending = self.store.active_summaries('tasks', QUEUED)
+            queued = sorted((t for t in pending if not t.get('archived')), key=lambda t: (t['priority'], t['seq']))
             for task in queued:
+                assignment = None
                 with self.lock,self.store.lock:
                     if self.settings.get('paused') or self.stop_event.is_set():break
                     task=self.store.get('tasks',task['id'])
                     previous=(task['status'],task.get('reason'))
-                    if task.get('archived') or task['status'] not in ('queued','waiting','blocked'):continue
+                    if task.get('archived') or task['status'] not in QUEUED:continue
                     if task.get('preparation_retry_at',0)>time.time():continue
                     if task['project_id'] in self.project_storage_busy:
                         task.update(status='blocked',reason='等待项目存储整理完成')
@@ -776,22 +811,22 @@ class Engine:
                         task.update(reason='等待上次实验后台收尾完成')
                     elif self.uploads and self.uploads.pending(task['project_id'],task['id']):
                         task.update(status='blocked',reason='等待输入文件上传及后台导入完成；导入失败时请重试或取消上传')
-                    elif not dependencies_ready(task,self.store.summaries('tasks')):
-                        task.update(status='blocked',reason=dependency_reason(task,self.store.summaries('tasks')))
+                    elif reason := dependency_reason(task, self.store.summaries_by_id('tasks', task.get('depends_on', []))):
+                        task.update(status='blocked', reason=reason)
                     else:
                         if self.background_runtime and (len(self.runtime_pending)>=8 or sum(v['kind'] in ('launch_reserved','recover_preparation') for v in self.runtime_pending.values())>=4 or any(v['kind'] in ('launch_reserved','recover_preparation') and v['project_id']==task['project_id'] for v in self.runtime_pending.values())):
                             task.update(status='waiting',reason='等待实验准备工作线程；已有实验正在后台传输或核验')
                         else:
-                            assignment=choose(task,self.store.all('servers'),self.store.summaries('tasks'),self.settings)
+                            # Re-read live reservations under the same lock as reserve_task.
+                            servers = self.store.all('servers')
+                            assignment = choose(task, servers, self.store.active_summaries('tasks', ACTIVE), self.settings)
                             if assignment:
-                                reserved=self.reserve_task(task,*assignment)
-                                task=reserved
-                                if self.background_runtime:self.submit_runtime(reserved,self.launch_reserved,*assignment)
-                            else:task.update(status='waiting',reason='等待可用工作目录；可释放空间后重新排队或添加工作盘' if task.get('disk_exclusions') else '等待符合显存、利用率、服务器范围和磁盘门槛的 GPU')
-                    if task['status'] in ('queued','waiting','blocked') and previous!=(task['status'],task.get('reason')):self.store.put('tasks',task)
-                if 'reserved' in locals():
-                    if not self.background_runtime:self.launch_reserved(reserved,*assignment)
-                    del reserved
+                                task = self.reserve_task(task, *assignment)
+                                if self.background_runtime:self.submit_runtime(task,self.launch_reserved,*assignment)
+                            else:task.update(status='waiting',reason=gpu_wait_reason(task, servers, self.settings))
+                    if task['status'] in QUEUED and previous!=(task['status'],task.get('reason')):self.store.put('tasks',task)
+                if assignment and not self.background_runtime:
+                    self.launch_reserved(task, *assignment)
         if self.stop_event.is_set():return
         if time.time()-self.last_cleanup>self.settings['cleanup_check_seconds']:
             self.last_cleanup=time.time()
@@ -889,18 +924,20 @@ class Engine:
         self.check_task_cancel(task)
         # Refresh resources after potentially lengthy transfers; reapply policy and mask.
         fresh = self.probe_server(server)
-        if server.get('extra_work_roots'):
-            slot=fresh.get('work_volumes',{}).get(task['work_root'],{})
-            if slot.get('error') or 'free_gb' not in slot:raise ValueError('所选工作盘不可用，请核对挂载')
-            if slot['free_gb'] < server.get('min_disk_gb',5):raise workdirs.WorkDiskFull('所选工作盘低于保留空间')
         fresh['remote_sampled_at']=fresh.get('sampled_at')
         fresh['sampled_at']=time.time()
         with self.store.lock:
             current = self.store.get('servers',server['id'])
-            self.save_work_sample(current,fresh)
-            current['connected']=True
-            self.store.put('servers',current)
-            others = [t for t in self.store.summaries('tasks') if t['id']!=task['id']]
+            if self.save_work_sample(current, fresh):
+                current.update(connected=True, error='')
+                self.store.put('servers', current)
+            else:
+                fresh = current['snapshot']
+            if current.get('extra_work_roots'):
+                slot = fresh.get('work_volumes', {}).get(task['work_root'], {})
+                if slot.get('error') or 'free_gb' not in slot:raise ValueError('所选工作盘不可用，请核对挂载')
+                if slot['free_gb'] < current.get('min_disk_gb',5):raise workdirs.WorkDiskFull('所选工作盘低于保留空间')
+            others = [t for t in self.store.active_summaries('tasks', ACTIVE) if t['id']!=task['id']]
             decision = choose(task,[current],others,self.settings)
             if not decision:
                 raise ValueError('传输后资源条件已改变，等待重新调度')
@@ -961,7 +998,7 @@ class Engine:
         task['content_transfer']=transfer;self.put_runtime_task(task)
 
     def recover(self):
-        active=[t for t in self.store.summaries('tasks') if t['status'] in ACTIVE]
+        active = self.store.active_summaries('tasks', ACTIVE)
         if self.background_runtime:
             start=next((i+1 for i,t in enumerate(active) if t['id']==self.recovery_cursor),0)
             active=active[start:]+active[:start]
@@ -1018,7 +1055,9 @@ class Engine:
                     elif any(key!=task['id'] and v['project_id']==task['project_id'] and (v['kind']=='launch_reserved' or v['kind']=='recover_preparation' and v['preparation_order']<(task.get('preparation_started_at',task.get('created_at',0)),task.get('seq',0),task['id'])) for key,v in self.runtime_pending.items()):
                         task['reason']='输入和传输目录已保留，等待同项目准备工作完成'
                     else:
-                        assignment=choose(task,[server],[t for t in self.store.summaries('tasks') if t['id']!=task['id']],self.settings)
+                        server = self.store.get('servers', task['server_id'])
+                        others = [t for t in self.store.active_summaries('tasks', ACTIVE) if t['id'] != task['id']]
+                        assignment = choose(task, [server], others, self.settings)
                         task['reason']='继续中断的实验准备' if assignment else '输入和传输目录已保留，等待原服务器符合调度条件'
                         if assignment and task['id'] in self.runtime_pending:self.runtime_pending[task['id']]['kind']='launch_reserved'
                     self.put_runtime_task(task)
@@ -1240,10 +1279,10 @@ class Engine:
         return value
 
     def schedule_content_scans(self):
-        tasks=self.store.summaries('tasks');caches={v['id']:v for v in self.store.all('content_caches')};seen=set()
+        tasks=self.store.active_summaries('tasks', ACTIVE);caches={v['id']:v for v in self.store.all('content_caches')};seen=set()
         for project in self.store.all('projects'):
             pid=project['id']
-            if pid in self.project_storage_busy or any(t['project_id']==pid and t['status'] in ACTIVE for t in tasks):continue
+            if pid in self.project_storage_busy or any(t['project_id']==pid for t in tasks):continue
             if not (self.local_project(pid)/'objects').is_dir():continue
             for server in self.storage_servers('work'):
                 if not server.get('connected') or not server.get('enabled'):continue
@@ -1316,9 +1355,10 @@ class Engine:
             if not result.get('ok'):
                 raise ValueError(result.get('error','基准测试失败'))
             result.update(measured_at=time.time(), gpu_uuid=gpu.get('uuid'), gpu_index=gpu_index)
-            server = self.store.get('servers',server_id)
-            server.setdefault('benchmarks',{})[gpu.get('uuid') or str(gpu_index)]=result
-            self.store.put('servers',server)
+            with self.store.lock:
+                server = self.store.get('servers',server_id)
+                server.setdefault('benchmarks',{})[gpu.get('uuid') or str(gpu_index)]=result
+                self.store.put('servers',server)
             return result
 
     def upload_dataset(self, dataset_id, job=None):

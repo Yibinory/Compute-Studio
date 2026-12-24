@@ -34,16 +34,41 @@ def dependency_reason(task, tasks):
     return '等待前序：'+'；'.join(pending[:3])+('；另有 '+str(len(pending)-3)+' 个前序未就绪' if len(pending)>3 else '') if pending else ''
 
 
-def choose(task, servers, tasks, settings):
-    """Rank globally: idle first, measured TFLOPS, available memory, stable IDs."""
-    if task.get('archived'):return None
-    options = []
-    now = time.time()
+def _candidate_servers(task, servers):
     for server in servers:
         if not server.get('enabled') or server.get('paused') or not server.get('connected'):
             continue
         if task.get('server_ids') and server['id'] not in task['server_ids']:
             continue
+        yield server
+
+
+def gpu_wait_reason(task, servers, settings):
+    candidates = list(_candidate_servers(task, servers))
+    if len(candidates) == 1:
+        server = candidates[0]
+        sampled = server.get('snapshot', {}).get('sampled_at')
+        limit = settings.get('stale_seconds', 30)
+        age = time.time() - sampled if sampled else None
+        if age is not None and age > limit:
+            stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(sampled))
+            name = server.get('name') or server['id']
+            # Keep the age at first rejection so every tick needn't rewrite every waiting task.
+            prefix = f'{name} 的 GPU 快照已过期，最近成功采样于 {stamp}，有效期 {limit} 秒'
+            if (task.get('reason') or '').startswith(prefix):
+                return task['reason']
+            return f'{prefix}，首次发现过期时已过去 {age:.1f} 秒，等待重新采样'
+    if task.get('disk_exclusions'):
+        return '等待可用工作目录；可释放空间后重新排队或添加工作盘'
+    return '等待符合显存、利用率、服务器范围和磁盘门槛的 GPU'
+
+
+def choose(task, servers, tasks, settings):
+    """Rank globally: idle first, measured TFLOPS, available memory, stable IDs."""
+    if task.get('archived'):return None
+    options = []
+    now = time.time()
+    for server in _candidate_servers(task, servers):
         snap = server.get('snapshot', {})
         if now - snap.get('sampled_at', 0) > settings.get('stale_seconds', 30):
             continue

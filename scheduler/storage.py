@@ -168,6 +168,19 @@ class Store:
         if not row:raise ValueError('记录不存在')
         return json.loads(row[0])
 
+    def summaries_by_id(self, kind, keys):
+        """Fetch only the requested summaries. Missing IDs are omitted."""
+        rows = []
+        with self.lock:
+            # Leave room for kind on SQLite builds with a 999 parameter limit.
+            for start in range(0, len(keys), 900):
+                batch = keys[start:start+900]
+                placeholders = ','.join('?' for _ in batch)
+                rows.extend(self.db.execute(
+                    f'SELECT data FROM record_summaries WHERE kind=? AND id IN ({placeholders})',
+                    (kind, *batch)))
+        return [json.loads(raw) for raw, in rows]
+
     def put_many(self,records):
         rows=[(kind,value['id'],json.dumps(value,ensure_ascii=False)) for kind,value in records]
         summaries=[(kind,value['id'],json.dumps(self.summary(kind,value),ensure_ascii=False)) for kind,value in records if kind in ('datasets','jobs','replicas','notes','tasks','dataset_notes')]
